@@ -6,3 +6,7 @@
 *~
 .DS_Store
 __pycache__/
+.env
+.env.*
+cli.mjs
+TRACKER_QUEUE.md
