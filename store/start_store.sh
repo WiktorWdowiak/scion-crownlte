@@ -1,4 +1,5 @@
 #!/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin
 ln -sf /redwood/lib/libhakios.dylib /tmp/h.dylib
 ln -sf /redwood/lib/libhakios.sb.dylib /tmp/hs.dylib
 ln -sf /redwood/lib/libhakios.media.dylib /tmp/hm.dylib
