@@ -15,7 +15,8 @@
 
 ## 4. Hardware & iOSOnAnd Tracker Verification
 - [x] **Thermals under load (`thermal`)**: Verified under sustained 6-thread CPU load (`kern.hakios.thermal_max_mc` rose from `46724` / 46.7 °C to `62241` / 62.2 °C peak across `big1..6`, `little5`, `g3d1`, `isp2`, `battery=34`, `gov_policy=1`, `thermal_reads=6369`, zero panics/trips).
-- [ ] **GPU compositing (`gpu`)**: Test `metal=3` / `metal=4` for `WebKit.GPU` and `backboardd` compositing stability.
+- [ ] **GPU compositing (`gpu`)**: Apply and test `gpu/` optimization patches (`frontend-nocopy-and-cpufast.patch` for `newTextureWithBytesNoCopy:`/`SweetTextureLayout` shadows + `CPUFAST_VIEWPORT`, `m2v-patches/0105` `USER_INTERACTIVE` QoS, `0109`), then port `SWEET_PREWARM`, `SWEET_ENCTHREAD`, `SWEET_DEADFILL`, `0106`–`0111` (`SWEET_SHADOW_SEED`, `SweetKept`), and PanVK `STORAGE_BIT` Wall 3 fix — see [docs/gpu-compositing-optimization.md](docs/gpu-compositing-optimization.md).
+  - Baseline measured on Note9: `backboardd` Metal commits averaged `13.3 ms` (`111 ms` max), `40.9%` CPU, `mali_gov_frame=572`; `fb_swapwait=0` removed swipe lag; missing `newTextureWithBytesNoCopy:` caused missing UI shadows. `-backboardd` restored in `/private/var/db/HakiosMetal.clients` until optimized build is deployed.
 - [ ] **OpenGL ES (`gles`)**: Investigate why `[[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2]` returns `nil` (`kern.hakios.mali_gl=0`) on `crownlte`.
 - [ ] **Flashlight (`torch`)**: Control Center button appears with `torch=3`, but `/dev/hakios-torch` is missing (`s2mpb02_torch` `get(REG_ID)` or `configure()` failed on Note9); test `torch=1` to inspect S2MPB02 I2C/GPIO state.
 - [ ] **Remaining areas**: Rear camera sensors (`camera`), HEVC audio stutter (`video-encode`), and USB gadget/serial.

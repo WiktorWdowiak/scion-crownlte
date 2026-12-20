@@ -1,0 +1,183 @@
+--- /root/cooblg-scion-kernel/userland/src/metalvk/NativeBridgeMetalFrontend.mm	2026-12-17 20:24:34.391653200 +0100
++++ /tmp/opt_test/NativeBridgeMetalFrontend.mm	2026-12-20 11:11:30.546771451 +0100
+@@ -1191,7 +1191,11 @@
+ 
+ @interface NBRenderEncoder : NBEncoder
+ @end
+-@implementation NBRenderEncoder
++@implementation NBRenderEncoder {
++ bool _hasViewport,_hasScissor;
++ MTLViewport _lastViewport;
++ MTLScissorRect _lastScissor;
++}
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
+  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
+@@ -1220,12 +1224,19 @@
+  [self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
+ }
+ - (void)setViewport:(MTLViewport)v {
++ if(_hasViewport && _lastViewport.originX==v.originX && _lastViewport.originY==v.originY &&
++    _lastViewport.width==v.width && _lastViewport.height==v.height &&
++    _lastViewport.znear==v.znear && _lastViewport.zfar==v.zfar) return;
+  const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+  [self check:nmb_render_set_viewport(self.handle,values) what:"setViewport"];
++ _lastViewport=v;_hasViewport=true;
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
++ if(_hasScissor && _lastScissor.x==r.x && _lastScissor.y==r.y &&
++    _lastScissor.width==r.width && _lastScissor.height==r.height) return;
+  const uint64_t values[4]={r.x,r.y,r.width,r.height};
+  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
++ _lastScissor=r;_hasScissor=true;
+ }
+ // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
+ - (void)raster {
+@@ -2020,6 +2031,88 @@
+  return true;
+ }
+ 
++static uint64_t sweetTexelBytes(MTLPixelFormat f) {
++ switch((NSUInteger)f) {
++ case 1: case 10: case 11: case 12: case 13: case 14: return 1;
++ case 20: case 22: case 23: case 24: case 25: case 30: case 32: case 33: case 34: case 40: case 41: case 42: case 43: return 2;
++ case 103: case 104: case 105: case 110: case 111: case 112: case 113: case 114: case 115: case 552: case 553: return 8;
++ case 123: case 124: case 125: return 16;
++ default: return 4;
++ }
++}
++typedef struct {uint64_t w[2];} SweetWatermark;
++static bool sweetBlock(MTLPixelFormat f, uint32_t *bw, uint32_t *bh, uint32_t *bytes) {
++ static const uint8_t astc[][2] = {{4,4},{5,4},{5,5},{6,5},{6,6},{0,0},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
++ const NSUInteger n = (NSUInteger)f;
++ if((n >= 186 && n <= 200) || (n >= 204 && n <= 218)) {
++  const NSUInteger i = n >= 204 ? n - 204 : n - 186;
++  if(!astc[i][0]) return false;
++  *bw = astc[i][0]; *bh = astc[i][1]; *bytes = 16; return true;
++ }
++ switch(n) {
++ case 170: case 172: case 180: case 181: case 182: case 183: *bw = 4; *bh = 4; *bytes = 8; return true;
++ case 174: case 176: case 178: case 179: *bw = 4; *bh = 4; *bytes = 16; return true;
++ default: return false;
++ }
++}
++static uint64_t sweetLinearAlignment(void) {
++ static uint64_t align=0;
++ if(!align){const char *e=getenv("SWEET_LINEAR_ALIGN");const uint64_t v=e?strtoull(e,nullptr,0):64;align=v && !(v&(v-1))?v:64;}
++ return align;
++}
++static uint64_t sweetLinearRow(MTLPixelFormat format, uint64_t width) {
++ if(!width)return 0;
++ uint32_t bw=0,bh=0,bb=0;
++ if(sweetBlock(format,&bw,&bh,&bb))return 0;
++ const uint64_t row=sweetTexelBytes(format)*width,align=sweetLinearAlignment();
++ return (row+align-1)&~(align-1);
++}
++@interface SweetMemoryOwner : NSObject
++@property(nonatomic,copy) void (^deallocator)(void *,NSUInteger);
++@property(nonatomic) void *bytes;
++@property(nonatomic) NSUInteger length;
++@end
++@implementation SweetMemoryOwner
++- (void)dealloc {if(_deallocator)_deallocator(_bytes,_length);}
++@end
++static char sweetMemoryOwnerKey;
++@interface SweetTextureLayout : NSObject
++- (instancetype)initWithRow:(uint64_t)row height:(uint64_t)height texel:(uint64_t)texel;
++- (instancetype)initWithBlocks:(uint32_t)bw by:(uint32_t)bh bytes:(uint32_t)bytes width:(uint64_t)width height:(uint64_t)height;
++@end
++@implementation SweetTextureLayout {
++ uint64_t _row,_height,_texel;
++ uint32_t _bw,_bh;
++}
++- (instancetype)initWithRow:(uint64_t)row height:(uint64_t)height texel:(uint64_t)texel {
++ if((self=[super init])){_row=row;_height=height;_texel=texel?texel:4;_bw=_bh=1;}
++ return self;
++}
++- (instancetype)initWithBlocks:(uint32_t)bw by:(uint32_t)bh bytes:(uint32_t)bytes width:(uint64_t)width height:(uint64_t)height {
++ if((self=[super init])){_bw=bw;_bh=bh;_texel=bytes;_row=(width+bw-1)/bw*bytes;_height=(height+bh-1)/bh;}
++ return self;
++}
++- (NSUInteger)size {const uint64_t page=(uint64_t)getpagesize();return (NSUInteger)((_row*_height+page-1)&~(page-1));}
++- (NSUInteger)alignment {return (NSUInteger)getpagesize();}
++- (MTLSize)copyGranularity {return MTLSizeMake(_bw,_bh,1);}
++- (SweetWatermark)watermark {SweetWatermark none={{0,0}};return none;}
++- (void)initializeTextureMemory:(void *)memory {(void)memory;}
++- (void)finalizeTextureMemory:(void *)memory {(void)memory;}
++- (void)copyFromLinearBytes:(const void *)src linearOffset:(NSUInteger)offset linearBytesPerRow:(NSUInteger)srcRow linearBytesPerImage:(NSUInteger)image
++            toTextureMemory:(void *)dst textureSlice:(NSUInteger)slice textureLevel:(NSUInteger)level textureRegion:(MTLRegion)r {
++ (void)image;if(slice || level)return;
++ const NSUInteger x0=r.origin.x/_bw,y0=r.origin.y/_bh,w=(r.size.width+_bw-1)/_bw,h=(r.size.height+_bh-1)/_bh;
++ for(NSUInteger y=0;y<h && y0+y<_height;y++)
++  memcpy((uint8_t *)dst+(y0+y)*_row+x0*_texel,(const uint8_t *)src+offset+y*srcRow,w*_texel);
++}
++- (void)copyFromTextureMemory:(const void *)src textureSlice:(NSUInteger)slice textureLevel:(NSUInteger)level textureRegion:(MTLRegion)r
++              toLinearBytes:(void *)dst linearOffset:(NSUInteger)offset linearBytesPerRow:(NSUInteger)dstRow linearBytesPerImage:(NSUInteger)image {
++ (void)image;if(slice || level)return;
++ const NSUInteger x0=r.origin.x/_bw,y0=r.origin.y/_bh,w=(r.size.width+_bw-1)/_bw,h=(r.size.height+_bh-1)/_bh;
++ for(NSUInteger y=0;y<h && y0+y<_height;y++)
++  memcpy((uint8_t *)dst+offset+y*dstRow,(const uint8_t *)src+(y0+y)*_row+x0*_texel,w*_texel);
++}
++@end
+ @interface NBDeviceMethods : NSObject
+ @end
+ @implementation NBDeviceMethods
+@@ -2096,17 +2189,50 @@
+  for(NSUInteger i=0;i<count;i++)if(resources[i])[held addObject:resources[i]];
+  group.resources=held;return group;
+ }
+-// Not made here: a texture over raw memory in Apple's layout, and Apple's texture layout object. Both are refused, with the reason, rather than
+-// answered with a guessed shape.
++// Scion / SweetMetal2: page-aligned no-copy texture + linear MTLTextureLayout SPI (fixes RenderBox/CoreAnimation shadows).
+ - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)d deallocator:(void (^)(void *,NSUInteger))deallocator {
+- (void)bytes;(void)length;(void)d;(void)deallocator;
+- NBLOG(@"native-metal: newTextureWithBytesNoCopy:length:descriptor:deallocator: is not implemented (Apple's texture layout of raw memory is not known)");
+- return nil;
++ const size_t page=(size_t)getpagesize();
++ if(!bytes || !d || !length || ((uintptr_t)bytes&(page-1)) || d.textureType!=MTLTextureType2D || d.mipmapLevelCount>1 || d.arrayLength>1 || d.sampleCount>1){
++  NBLOG(@"native-metal: newTextureWithBytesNoCopy refused (%p %lu type %lu levels %lu)",bytes,(unsigned long)length,(unsigned long)d.textureType,(unsigned long)d.mipmapLevelCount);
++  return nil;
++ }
++ uint32_t bw=0,bh=0,bb=0;
++ if(sweetBlock(d.pixelFormat,&bw,&bh,&bb)) {
++  const NSUInteger row=(d.width+bw-1)/bw*bb,rows=(d.height+bh-1)/bh;
++  if(row*rows>length){NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu needs %lu bytes, has %lu",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)(row*rows),(unsigned long)length);return nil;}
++  MTLTextureDescriptor *own=[d copy];
++  own.storageMode=MTLStorageModeShared;
++  id<MTLTexture> texture=[(id<MTLDevice>)self newTextureWithDescriptor:own];
++  if(!texture)return nil;
++  [texture replaceRegion:MTLRegionMake2D(0,0,d.width,d.height) mipmapLevel:0 withBytes:bytes bytesPerRow:row];
++  SweetMemoryOwner *owner=[SweetMemoryOwner new];owner.deallocator=deallocator;owner.bytes=bytes;owner.length=length;
++  objc_setAssociatedObject(texture,&sweetMemoryOwnerKey,owner,OBJC_ASSOCIATION_RETAIN);
++  return texture;
++ }
++ uint64_t row=sweetLinearRow(d.pixelFormat,d.width);
++ if(row && row*d.height>length)row=sweetTexelBytes(d.pixelFormat)*d.width;
++ if(row && row*d.height>length && length%d.height==0)row=length/d.height;
++ if(!row || row*d.height>length){NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu does not fit %lu bytes",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)length);return nil;}
++ id<MTLBuffer> buffer=[(id<MTLDevice>)self newBufferWithBytesNoCopy:bytes length:(length+page-1)&~(page-1) options:MTLResourceStorageModeShared deallocator:deallocator];
++ if(!buffer)return nil;
++ return (id<MTLTexture>)textureOnBuffer((NBBuffer *)buffer,d,0,row,false);
+ }
+ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed {
+- (void)d;(void)backed;
+- NBLOG(@"native-metal: newTextureLayoutWithDescriptor:isHeapOrBufferBacked: is not implemented (Apple's layout object is not known)");
+- return nil;
++ (void)backed;
++ if(!d || d.textureType!=MTLTextureType2D || d.mipmapLevelCount>1 || d.arrayLength>1 || d.sampleCount>1){
++  NBLOG(@"native-metal: newTextureLayoutWithDescriptor refused (type %lu levels %lu)",(unsigned long)d.textureType,(unsigned long)d.mipmapLevelCount);
++  return nil;
++ }
++ uint32_t bw=0,bh=0,bb=0;
++ if(sweetBlock(d.pixelFormat,&bw,&bh,&bb))
++  return [[SweetTextureLayout alloc] initWithBlocks:bw by:bh bytes:bb width:d.width height:d.height];
++ const uint64_t row=sweetLinearRow(d.pixelFormat,d.width);
++ if(!row){NBLOG(@"native-metal: newTextureLayoutWithDescriptor: no linear pitch for fmt %lu",(unsigned long)d.pixelFormat);return nil;}
++ return [[SweetTextureLayout alloc] initWithRow:row height:d.height texel:sweetTexelBytes(d.pixelFormat)];
++}
++- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
++ (void)format;
++ return (NSUInteger)sweetLinearAlignment();
+ }
+ - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {(void)count;return [(id<MTLDevice>)self newCommandQueue];}
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
